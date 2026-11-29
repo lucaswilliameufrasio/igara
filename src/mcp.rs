@@ -102,7 +102,8 @@ impl IgaraMcpServer {
 
         let source = args.source.as_deref().unwrap_or(".");
         let defaults = build::BuildOptions::default();
-        let options = build::BuildOptions {
+        let mut options = build::BuildOptions {
+            journal: None,
             artifacts: args.artifacts,
             output: args.output.map(Into::into).unwrap_or(defaults.output),
             connect_timeout: std::time::Duration::from_secs(args.connect_timeout.unwrap_or(10)),
@@ -116,6 +117,10 @@ impl IgaraMcpServer {
             cancellation: context.ct.clone(),
             ssh_config: None,
         };
+        match crate::history::Journal::begin(self.repo.clone(), &host, &options) {
+            Ok(journal) => options.journal = Some(journal),
+            Err(error) => return tool_error(format!("cannot record build: {error}")),
+        }
         match build::build_with_output(
             &host.ssh_alias,
             Path::new(source),

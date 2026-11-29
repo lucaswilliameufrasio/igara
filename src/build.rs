@@ -105,6 +105,23 @@ pub(crate) async fn build_with_output(
     options: &BuildOptions,
     output: BuildOutput,
 ) -> Result<BuildResult> {
+    let result = run_build(alias, source, command, excludes, keep, options, output).await;
+    if let Some(journal) = &options.journal {
+        journal.finish()?;
+        return result.map_err(|error| eyre!("{error:#}; build ID: {}", journal.id));
+    }
+    result
+}
+
+async fn run_build(
+    alias: &str,
+    source: &Path,
+    command: &[String],
+    excludes: &[String],
+    keep: bool,
+    options: &BuildOptions,
+    output: BuildOutput,
+) -> Result<BuildResult> {
     options.validate()?;
     if alias.is_empty() || alias.starts_with('-') || alias.contains(['\0', '\n', '\r']) {
         bail!("invalid SSH alias");
@@ -144,10 +161,19 @@ pub(crate) async fn build_with_output(
             }
         }
     }
+    let state = |phase, workspace| match &options.journal {
+        Some(journal) => journal.state(phase, workspace),
+        None => Ok(()),
+    };
+    state("preflight", "none")?;
     bounded(options, options.connect_timeout + Duration::from_secs(2), "SSH preflight",
         status_command(ssh_command(alias, options,
             "python3 -c 'import os, signal, select; assert hasattr(os, \"WNOWAIT\")' && command -v tar >/dev/null"), output)).await?;
-    let id = uuid7::uuid7().to_string();
+    let id = options
+        .journal
+        .as_ref()
+        .map_or_else(|| uuid7::uuid7().to_string(), |journal| journal.id.clone());
+    state("source", "uncertain")?;
     let remote_path = format!("~/.cache/igara/builds/{id}");
     let transfer = bounded(
         options,
@@ -157,8 +183,9 @@ pub(crate) async fn build_with_output(
     )
     .await;
     if let Err(error) = transfer {
-        return Err(failure_with_cleanup(error, alias, &id, options, keep).await);
+        return Err(failure_with_cleanup(error, alias, &id, options, keep, "source").await);
     }
+    state("execution", "uncertain")?;
     let script = helper_command(
         "run",
         &id,
@@ -175,8 +202,9 @@ pub(crate) async fn build_with_output(
     )
     .await;
     if let Err(error) = execution {
-        return Err(failure_with_cleanup(error, alias, &id, options, keep).await);
+        return Err(failure_with_cleanup(error, alias, &id, options, keep, "execution").await);
     }
+    state("artifacts", "retained")?;
     let artifacts = match bounded(
         options,
         options.transfer_timeout,
@@ -194,9 +222,11 @@ pub(crate) async fn build_with_output(
         }
     };
     if !keep {
+        state("cleanup", "uncertain")?;
         cleanup(alias, &id, options).await.with_context(|| format!(
             "build succeeded, but cleanup is unconfirmed; workspace may remain at {remote_path}; local artifacts: {artifacts:?}"))?;
     }
+    state("complete", if keep { "retained" } else { "removed" })?;
     Ok(BuildResult {
         retained_workspace: keep.then_some(remote_path),
         artifacts,
@@ -209,17 +239,30 @@ async fn failure_with_cleanup(
     id: &str,
     options: &BuildOptions,
     keep: bool,
+    phase: &str,
 ) -> color_eyre::Report {
     let location = format!("~/.cache/igara/builds/{id}");
     if keep {
+        if let Some(journal) = &options.journal
+            && let Err(err) = journal.state(phase, "retained")
+        {
+            return err;
+        }
         return eyre!("{error:#}; workspace retained (if created) at {location}");
     }
     // Cancellation drops stdin/SSH; give the remote supervisor time to stop its group.
     tokio::time::sleep(Duration::from_millis(500)).await;
     match cleanup(alias, id, options).await {
-        Ok(()) => eyre!(
-            "{error:#}; workspace removed; remote termination is best-effort on connection loss"
-        ),
+        Ok(()) => {
+            if let Some(journal) = &options.journal
+                && let Err(err) = journal.state(phase, "removed")
+            {
+                return err;
+            }
+            eyre!(
+                "{error:#}; workspace removed; remote termination is best-effort on connection loss"
+            )
+        }
         Err(cleanup_error) => eyre!(
             "{error:#}; cleanup unconfirmed ({cleanup_error:#}); workspace may remain at {location}"
         ),
@@ -305,9 +348,7 @@ async fn transfer_source(
     excludes: &[String],
     options: &BuildOptions,
 ) -> Result<()> {
-    let script = format!(
-        "set -eu\nworkdir=\"$HOME/.cache/igara/builds/{id}\"\nmkdir -p \"$(dirname \"$workdir\")\"\nmkdir -m 700 \"$workdir\"\ntar -xf - -C \"$workdir\""
-    );
+    let script = helper_command("receive", id, &[]);
     let mut ssh = spawn_owned(
         ssh_command(alias, options, &script)
             .stdin(Stdio::piped())
@@ -339,6 +380,27 @@ fn spawn_tar(source: &Path, excludes: &[String]) -> Result<OwnedChild> {
     }
     spawn_owned(command.args(["-cf", "-", "."]).stdout(Stdio::piped()))
         .context("failed to start local tar")
+}
+
+pub async fn preview(source: &Path, excludes: &[String], command: &[String]) -> Result<()> {
+    println!("Command: {}", serde_json::to_string(command)?);
+    println!("Excluded patterns: {DEFAULT_EXCLUDES:?} {excludes:?}");
+    let mut archive = spawn_tar(source, excludes)?;
+    let mut listing = spawn_owned(Command::new("tar").args(["-tf", "-"]).stdin(Stdio::piped()))?;
+    let mut reader = archive
+        .take_stdout()
+        .ok_or_else(|| eyre!("missing archive"))?;
+    let mut writer = listing
+        .take_stdin()
+        .ok_or_else(|| eyre!("missing listing input"))?;
+    let size = io::copy(&mut reader, &mut writer).await?;
+    drop(writer);
+    let (created, listed) = tokio::try_join!(archive.wait(), listing.wait())?;
+    if !created.success() || !listed.success() {
+        bail!("archive preview failed");
+    }
+    println!("Archive: {size} bytes");
+    Ok(())
 }
 
 async fn download_artifacts(alias: &str, id: &str, options: &BuildOptions) -> Result<Vec<PathBuf>> {
@@ -399,18 +461,50 @@ async fn download_artifacts(alias: &str, id: &str, options: &BuildOptions) -> Re
         }
         staged.push((
             temporary,
+            artifact,
+            bytes,
             options
                 .output
                 .join(artifact.rsplit('/').next().unwrap_or_default()),
         ));
     }
     let mut published = Vec::new();
-    for (temporary, destination) in staged {
+    for (temporary, artifact, bytes, destination) in staged {
         temporary.persist_noclobber(&destination).map_err(|error| eyre!(
             "cannot publish {} without overwriting: {error}; partial local artifacts: {published:?}", destination.display()))?;
         published.push(destination);
+        if let Some(journal) = &options.journal {
+            journal.published(artifact, bytes)?;
+        }
     }
     Ok(published)
+}
+
+pub(crate) async fn fetch(alias: &str, id: &str, options: &BuildOptions) -> Result<()> {
+    bounded(
+        options,
+        options.transfer_timeout,
+        "artifact transfer",
+        download_artifacts(alias, id, options),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn inspect_workspace(
+    alias: &str,
+    id: &str,
+    options: &BuildOptions,
+    apply: bool,
+) -> Result<()> {
+    let script = helper_command(if apply { "remove" } else { "size" }, id, &[]);
+    bounded(
+        options,
+        options.transfer_timeout,
+        "workspace inspection",
+        status_command(ssh_command(alias, options, &script), BuildOutput::Inherit),
+    )
+    .await
 }
 
 async fn cleanup(alias: &str, id: &str, options: &BuildOptions) -> Result<()> {
@@ -438,7 +532,7 @@ fn helper_command(operation: &str, id: &str, arguments: &[String]) -> String {
     command
 }
 
-fn shell_quote(value: &str) -> String {
+pub(crate) fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 

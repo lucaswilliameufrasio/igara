@@ -14,9 +14,27 @@ pub fn context_exists(name: &str) -> Result<bool> {
     Ok(output.status.success())
 }
 
+pub fn check_target(name: &str, ssh_alias: &str) -> Result<()> {
+    let output = Command::new("docker")
+        .args([
+            "context",
+            "inspect",
+            "--format",
+            "{{.Endpoints.docker.Host}}",
+            name,
+        ])
+        .output()?;
+    if !output.status.success()
+        || String::from_utf8_lossy(&output.stdout).trim() != format!("ssh://{ssh_alias}")
+    {
+        bail!("context '{name}' exists but does not target ssh://{ssh_alias}; left unchanged");
+    }
+    Ok(())
+}
+
 pub fn create_context(name: &str, ssh_alias: &str) -> Result<()> {
     if context_exists(name)? {
-        return Ok(());
+        return check_target(name, ssh_alias);
     }
 
     let host = format!("host=ssh://{ssh_alias}");
@@ -46,6 +64,14 @@ pub fn remove_context(name: &str) -> Result<()> {
         bail!("docker context rm failed for '{name}'");
     }
 
+    Ok(())
+}
+
+pub fn remove_host_context(name: &str, ssh_alias: &str) -> Result<()> {
+    if context_exists(name)? {
+        check_target(name, ssh_alias)?;
+        remove_context(name)?;
+    }
     Ok(())
 }
 
@@ -111,6 +137,7 @@ mod tests {
             context_exists(&name).unwrap(),
             "context should exist after create"
         );
+        assert!(create_context(&name, "igara-another-host").is_err());
 
         // Idempotent: creating again is a no-op
         create_context(&name, "igara-test-nonexistent-host").unwrap();

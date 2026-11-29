@@ -7,6 +7,7 @@ use tokio_util::sync::CancellationToken;
 /// Budgets apply per phase; artifact bytes are bounded across all selected files.
 #[derive(Clone, Debug)]
 pub struct BuildOptions {
+    pub journal: Option<crate::history::Journal>,
     pub artifacts: Vec<String>,
     pub output: PathBuf,
     pub connect_timeout: Duration,
@@ -21,6 +22,7 @@ pub struct BuildOptions {
 impl Default for BuildOptions {
     fn default() -> Self {
         Self {
+            journal: None,
             artifacts: Vec::new(),
             output: PathBuf::from("dist"),
             connect_timeout: Duration::from_secs(10),

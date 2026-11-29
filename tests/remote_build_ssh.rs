@@ -413,6 +413,61 @@ async fn cli_build_and_doctor_use_isolated_registered_host() -> Result<()> {
 
 #[tokio::test]
 #[ignore = "requires local Linux OpenSSH server; run make test-ssh"]
+async fn profile_preview_fetch_and_clean_by_id() -> Result<()> {
+    let fixture = SshFixture::new()?;
+    let config = fixture.register_host()?;
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_igara"));
+        cmd.env("IGARA_CONFIG_DIR", &config)
+            .current_dir(&fixture.source);
+        cmd
+    };
+    fs::write(
+        fixture.source.join("igara-build.json"),
+        r#"{"release":{"command":["sh","-c","echo ran >> count"],"artifacts":["count","late"],"excludes":["private.txt"],"execution_timeout":15}}"#,
+    )?;
+    fs::write(fixture.source.join("private.txt"), "not transferred")?;
+    let preview = cli()
+        .args(["build", "unregistered", "--profile", "release", "--dry-run"])
+        .output()?;
+    assert!(preview.status.success());
+    let text = String::from_utf8(preview.stdout)?;
+    assert!(text.contains("./input.txt") && !text.contains("./private.txt"));
+    let failure = cli()
+        .args(["build", "fixture", "--profile", "release", "--ssh-config"])
+        .arg(fixture.options.ssh_config.as_ref().unwrap())
+        .output()?;
+    assert!(!failure.status.success());
+    let workspace = fixture.workspaces()?.pop().unwrap();
+    let id = workspace.file_name().unwrap().to_str().unwrap();
+    let history = cli().args(["builds", "history"]).output()?;
+    assert!(String::from_utf8(history.stdout)?.contains(id));
+    fs::write(workspace.join("late"), "restored")?;
+    assert!(cli().args(["builds", "fetch", id]).status()?.success());
+    assert_eq!(
+        fs::read_to_string(fixture.source.join("dist/count"))?,
+        "ran\n"
+    );
+    fs::write(fixture.source.join("dist/late"), "local edit")?;
+    assert!(cli().args(["builds", "fetch", id]).status()?.success());
+    assert_eq!(
+        fs::read_to_string(fixture.source.join("dist/late"))?,
+        "local edit"
+    );
+    assert!(cli().args(["builds", "clean", id]).status()?.success());
+    assert!(workspace.is_dir());
+    assert!(
+        cli()
+            .args(["builds", "clean", id, "--apply"])
+            .status()?
+            .success()
+    );
+    assert!(!workspace.exists());
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires local Linux OpenSSH server; run make test-ssh"]
 async fn transfer_timeout_and_connection_loss_are_reported_honestly() -> Result<()> {
     let mut fixture = SshFixture::new()?;
     fixture.options.transfer_timeout = Duration::from_millis(1);

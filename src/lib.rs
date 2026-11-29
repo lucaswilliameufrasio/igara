@@ -7,6 +7,7 @@ pub mod db;
 pub mod docker;
 pub mod doctor;
 pub mod errors;
+pub mod history;
 pub mod mcp;
 pub mod models;
 mod owned_process;

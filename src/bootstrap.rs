@@ -31,48 +31,68 @@ pub async fn inspect(alias: &str) -> Result<InspectResult> {
 }
 
 pub async fn apply(alias: &str, family: PlatformFamily) -> Result<()> {
-    let commands = match family {
-        PlatformFamily::Arch => vec![
-            "sudo pacman -Sy --noconfirm docker tailscale",
-            "sudo systemctl enable --now docker",
-            "sudo systemctl enable --now tailscaled",
-            "sudo usermod -aG docker $(whoami)",
-            r#"sudo mkdir -p /etc/docker && printf '{\n  \"features\": {\n    \"buildkit\": true\n  }\n}\n' | sudo tee /etc/docker/daemon.json >/dev/null"#,
-            "sudo systemctl restart docker",
-        ],
-        PlatformFamily::Debian => vec![
-            "sudo apt-get update",
-            "sudo apt-get install -y docker.io tailscale",
-            "sudo systemctl enable --now docker",
-            "sudo systemctl enable --now tailscaled",
-            "sudo usermod -aG docker $(whoami)",
-            r#"sudo mkdir -p /etc/docker && printf '{\n  \"features\": {\n    \"buildkit\": true\n  }\n}\n' | sudo tee /etc/docker/daemon.json >/dev/null"#,
-            "sudo systemctl restart docker",
-        ],
-        PlatformFamily::Fedora => vec![
-            "sudo dnf install -y docker tailscale",
-            "sudo systemctl enable --now docker",
-            "sudo systemctl enable --now tailscaled",
-            "sudo usermod -aG docker $(whoami)",
-            r#"sudo mkdir -p /etc/docker && printf '{\n  \"features\": {\n    \"buildkit\": true\n  }\n}\n' | sudo tee /etc/docker/daemon.json >/dev/null"#,
-            "sudo systemctl restart docker",
-        ],
-        PlatformFamily::Unknown => bail!("unsupported remote platform family"),
-    };
-
-    for command in commands {
+    for (description, command) in plan(alias, family).await? {
         let status = Command::new("ssh")
             .arg(alias)
-            .arg(command)
+            .arg(&command)
             .status()
             .await
-            .with_context(|| format!("failed to run remote command: {command}"))?;
+            .with_context(|| format!("failed to {description}"))?;
         if !status.success() {
-            bail!("remote bootstrap command failed: {command}");
+            bail!("remote bootstrap failed: {description}");
         }
     }
 
     Ok(())
+}
+
+pub async fn plan(alias: &str, family: PlatformFamily) -> Result<Vec<(String, String)>> {
+    let (install, docker) = match family {
+        PlatformFamily::Arch => ("sudo pacman -S --needed --noconfirm", "docker"),
+        PlatformFamily::Debian => (
+            "sudo apt-get update && sudo apt-get install -y",
+            "docker.io",
+        ),
+        PlatformFamily::Fedora => ("sudo dnf install -y", "docker"),
+        PlatformFamily::Unknown => bail!("unsupported remote platform family"),
+    };
+    let change = run_ssh(alias, &config_command("plan")).await?;
+    let mut steps = Vec::new();
+    for (tool, package) in [("docker", docker), ("tailscale", "tailscale")] {
+        if !run_ssh_status(alias, &format!("command -v {tool} >/dev/null")).await? {
+            steps.push((format!("install {package}"), format!("{install} {package}")));
+        }
+    }
+    for unit in ["docker", "tailscaled"] {
+        if !run_ssh_status(
+            alias,
+            &format!("systemctl is-enabled --quiet {unit} && systemctl is-active --quiet {unit}"),
+        )
+        .await?
+        {
+            steps.push((
+                format!("enable/start {unit}"),
+                format!("sudo systemctl enable --now {unit}"),
+            ));
+        }
+    }
+    if !run_ssh_status(alias, "id -nG | tr ' ' '\\n' | grep -qx docker").await? {
+        steps.push((
+            "add user to docker group".into(),
+            "sudo usermod -aG docker \"$(whoami)\"".into(),
+        ));
+    }
+    if change.trim() == "change" {
+        steps.push(("enable BuildKit in /etc/docker/daemon.json and restart docker".into(), format!("change=$({}) && if [ \"$change\" = change ]; then sudo systemctl restart docker; fi", config_command("apply"))));
+    }
+    Ok(steps)
+}
+
+fn config_command(mode: &str) -> String {
+    format!(
+        "sudo python3 -c {} {mode}",
+        crate::build::shell_quote(include_str!("docker_config.py"))
+    )
 }
 
 async fn run_ssh(alias: &str, command: &str) -> Result<String> {
@@ -97,6 +117,9 @@ async fn run_ssh_status(alias: &str, command: &str) -> Result<bool> {
         .status()
         .await
         .with_context(|| format!("failed to run remote status command: {command}"))?;
+    if status.code() == Some(255) {
+        bail!("SSH inspection failed");
+    }
     Ok(status.success())
 }
 

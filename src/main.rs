@@ -20,7 +20,14 @@ async fn main() -> Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(Commands::Build(args)) = &mut cli.command {
+        args.resolve_profile()?;
+        if args.dry_run {
+            args.options().validate()?;
+            return build::preview(&args.source, &args.excludes, &args.command).await;
+        }
+    }
     let paths = AppPaths::resolve()?;
     if let Some(Commands::Doctor(args)) = &cli.command {
         let host = if let Some(name) = &args.host {
@@ -120,7 +127,7 @@ async fn main() -> Result<()> {
             }
             HostCommands::Remove { name } => {
                 let host = repo.get_host_by_name(&name)?;
-                docker::remove_context(&host.docker_context_name)?;
+                docker::remove_host_context(&host.docker_context_name, &host.ssh_alias)?;
                 ssh::remove_managed_block(&paths.ssh_config_path()?, &host.ssh_alias)?;
                 let removed = repo.delete_host(&name)?;
                 if removed {
@@ -128,9 +135,10 @@ async fn main() -> Result<()> {
                 }
             }
             HostCommands::Use { name } => {
-                repo.set_default_host(&name)?;
                 let host = repo.get_host_by_name(&name)?;
+                docker::check_target(&host.docker_context_name, &host.ssh_alias)?;
                 docker::use_context(&host.docker_context_name)?;
+                repo.set_default_host(&name)?;
                 println!("Using host {}", host.name);
             }
             HostCommands::BootstrapAll => {
@@ -197,6 +205,13 @@ async fn main() -> Result<()> {
             }
         },
         Some(Commands::Docker { command }) => match command {
+            DockerCommands::Deploy {
+                name,
+                service,
+                public,
+            } => {
+                igara::services::deploy(&repo.get_host_by_name(&name)?, service, public).await?;
+            }
             DockerCommands::CreateContext { name } => {
                 let host = repo.get_host_by_name(&name)?;
                 docker::create_context(&host.docker_context_name, &host.ssh_alias)?;
@@ -204,12 +219,13 @@ async fn main() -> Result<()> {
             }
             DockerCommands::Use { name } => {
                 let host = repo.get_host_by_name(&name)?;
+                docker::check_target(&host.docker_context_name, &host.ssh_alias)?;
                 docker::use_context(&host.docker_context_name)?;
                 println!("Using docker context {}", host.docker_context_name);
             }
             DockerCommands::RemoveContext { name } => {
                 let host = repo.get_host_by_name(&name)?;
-                docker::remove_context(&host.docker_context_name)?;
+                docker::remove_host_context(&host.docker_context_name, &host.ssh_alias)?;
                 println!("Docker context {} removed", host.docker_context_name);
             }
             DockerCommands::Info { name } => {
@@ -223,16 +239,12 @@ async fn main() -> Result<()> {
         },
         Some(Commands::Build(args)) => {
             let host = repo.get_host_by_name(&args.host)?;
-            let options = build::BuildOptions {
-                artifacts: args.artifacts,
-                output: args.output,
-                connect_timeout: std::time::Duration::from_secs(args.connect_timeout),
-                transfer_timeout: std::time::Duration::from_secs(args.transfer_timeout),
-                execution_timeout: std::time::Duration::from_secs(args.execution_timeout),
-                max_artifact_bytes: args.max_artifact_bytes,
-                ssh_config: args.ssh_config,
-                ..Default::default()
-            };
+            let mut options = args.options();
+            options.journal = Some(igara::history::Journal::begin(
+                repo.clone(),
+                &host,
+                &options,
+            )?);
             let cancellation = options.cancellation.clone();
             let signal = tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
@@ -259,11 +271,39 @@ async fn main() -> Result<()> {
                 println!("Remote workspace retained at {path}");
             }
         }
+        Some(Commands::Builds { command }) => {
+            use igara::cli::BuildManagement::*;
+            match command {
+                History => igara::history::list(&repo)?,
+                Fetch { id } => igara::history::manage(repo, &paths.db_file, &id, None).await?,
+                Clean {
+                    id: Some(id),
+                    apply,
+                } => igara::history::manage(repo, &paths.db_file, &id, Some(apply)).await?,
+                Clean { id: None, .. } => {
+                    for id in igara::history::retained(&repo)? {
+                        igara::history::manage(repo.clone(), &paths.db_file, &id, Some(false))
+                            .await?;
+                    }
+                }
+            }
+        }
         Some(Commands::Doctor(_)) => unreachable!("doctor handled before database initialization"),
         Some(Commands::Mcp { command }) => match command {
             McpCommands::Serve => mcp::serve(Arc::clone(&repo)).await?,
         },
         Some(Commands::Bootstrap { command }) => match command {
+            BootstrapCommands::Plan { name } => {
+                let host = repo.get_host_by_name(&name)?;
+                let result = bootstrap::inspect(&host.ssh_alias).await?;
+                let steps = bootstrap::plan(&host.ssh_alias, result.platform_family).await?;
+                if steps.is_empty() {
+                    println!("No changes needed");
+                }
+                for (description, _) in steps {
+                    println!("{description}");
+                }
+            }
             BootstrapCommands::Inspect { name } => {
                 let host = repo.get_host_by_name(&name)?;
                 let result = bootstrap::inspect(&host.ssh_alias).await?;

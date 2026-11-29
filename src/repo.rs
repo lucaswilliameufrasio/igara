@@ -33,8 +33,9 @@ fn parse_timestamp(value: &str) -> rusqlite::Result<DateTime<Utc>> {
         })
 }
 
+#[derive(Debug)]
 pub struct HostRepository {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl HostRepository {

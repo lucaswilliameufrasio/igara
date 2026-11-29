@@ -1,5 +1,7 @@
 """Igará's remote Linux helper. Invoked over SSH, never installed globally."""
 import json
+import fcntl
+import shutil
 import os
 import select
 import signal
@@ -100,7 +102,23 @@ def artifact(build_id, relative):
 if __name__ == "__main__":
     try:
         operation, build_id = sys.argv[1:3]
-        if operation == "run":
+        path = workspace(build_id)
+        if operation == "receive":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.mkdir(mode=0o700)
+        lock = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not os.path.samestat(os.fstat(lock), path.lstat()):
+            raise ValueError("workspace changed")
+        if operation == "receive":
+            subprocess.run(["tar", "-xf", "-", "-C", path], check=True, pass_fds=(lock,))
+        elif operation in ("size", "remove"):
+            size = subprocess.check_output(["du", "-skx", "--", path], text=True).split()[0]
+            age = max(0, int(time.time() - path.stat().st_mtime))
+            print(f"{build_id}: {size} KiB, last modified {age}s ago", flush=True)
+            if operation == "remove":
+                shutil.rmtree(path)
+        elif operation == "run":
             sys.exit(run(build_id, float(sys.argv[3]), json.loads(sys.argv[4])))
         elif operation == "artifact":
             artifact(build_id, sys.argv[3])

@@ -46,6 +46,8 @@ impl DoctorReport {
 struct RemoteFacts {
     tar: bool,
     docker: bool,
+    #[serde(default)]
+    docker_status: String,
     supervision: bool,
     free_bytes: u64,
 }
@@ -77,10 +79,16 @@ pub async fn diagnose(host: Option<&HostProfile>, options: &BuildOptions) -> Res
             },
         );
     }
+    if which::which("docker").is_ok() {
+        check_local_daemon(&mut report).await;
+    }
     if let Some(host) = host {
         check_key(&mut report, std::path::Path::new(&host.ssh_key_path));
-        let script = "python3 -c 'import json,shutil,os; print(json.dumps(dict(tar=shutil.which(\"tar\") is not None,docker=shutil.which(\"docker\") is not None,supervision=hasattr(os,\"WNOWAIT\") and hasattr(os,\"killpg\"),free_bytes=shutil.disk_usage(os.path.expanduser(\"~\")).free)))'";
-        let mut command = ssh_command(&host.ssh_alias, options, script);
+        let script = format!(
+            "python3 -c {}",
+            crate::build::shell_quote(include_str!("doctor.py"))
+        );
+        let mut command = ssh_command(&host.ssh_alias, options, &script);
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -104,8 +112,14 @@ pub async fn diagnose(host: Option<&HostProfile>, options: &BuildOptions) -> Res
                     "Linux process-group supervision support");
                 report.add("remote.tar", if facts.tar { CheckStatus::Pass } else { CheckStatus::Fail },
                     if facts.tar { "available" } else { "install tar on the selected host" });
-                report.add("remote.docker", if facts.docker { CheckStatus::Pass } else { CheckStatus::Warning },
-                    if facts.docker { "CLI available (daemon not probed)" } else { "optional Docker CLI absent" });
+                report.add("remote.docker", if facts.docker_status == "ready" { CheckStatus::Pass } else { CheckStatus::Warning },
+                    match facts.docker_status.as_str() {
+                        "ready" => "daemon accessible",
+                        "permission" => "access denied; check socket permissions and user group membership",
+                        "timeout" => "daemon probe timed out; check daemon responsiveness",
+                        _ if facts.docker => "daemon unreachable; check service status and Docker endpoint",
+                        _ => "optional Docker CLI absent; install Docker if needed",
+                    });
                 report.add("remote.disk", if facts.free_bytes >= 1024 * 1024 * 1024 { CheckStatus::Pass } else {
                     CheckStatus::Warning
                 }, &format!("{} bytes available in home filesystem (not a reservation)", facts.free_bytes));
@@ -115,6 +129,72 @@ pub async fn diagnose(host: Option<&HostProfile>, options: &BuildOptions) -> Res
         }
     }
     Ok(report)
+}
+
+async fn check_local_daemon(report: &mut DoctorReport) {
+    use tokio::process::Command;
+    let probe = async {
+        let endpoint = if let Ok(host) = std::env::var("DOCKER_HOST") {
+            host
+        } else {
+            let context = Command::new("docker")
+                .args([
+                    "context",
+                    "inspect",
+                    "--format",
+                    "{{.Endpoints.docker.Host}}",
+                ])
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            String::from_utf8_lossy(&context.stdout).trim().to_owned()
+        };
+        if !(endpoint.starts_with("unix://") || endpoint.starts_with("npipe:////./pipe/")) {
+            return Ok::<_, std::io::Error>((
+                CheckStatus::Warning,
+                "nonlocal or unknown endpoint; use --host to inspect a registered host",
+            ));
+        }
+        let output = Command::new("docker")
+            .env_remove("DOCKER_CONTEXT")
+            .env_remove("DOCKER_HOST")
+            .args([
+                "--host",
+                &endpoint,
+                "info",
+                "--format",
+                "{{.ServerVersion}}",
+            ])
+            .env("LC_ALL", "C")
+            .kill_on_drop(true)
+            .output()
+            .await?;
+        Ok(if output.status.success() {
+            (CheckStatus::Pass, "daemon accessible")
+        } else if String::from_utf8_lossy(&output.stderr)
+            .to_lowercase()
+            .contains("permission denied")
+        {
+            (
+                CheckStatus::Warning,
+                "access denied; check socket permissions and group membership",
+            )
+        } else {
+            (
+                CheckStatus::Warning,
+                "daemon unreachable; check service status and endpoint",
+            )
+        })
+    };
+    let (status, message) = tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or((
+            CheckStatus::Warning,
+            "daemon probe failed or timed out; check Docker service",
+        ));
+    report.add("docker.daemon", status, message);
 }
 
 fn check_key(report: &mut DoctorReport, path: &std::path::Path) {

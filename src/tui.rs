@@ -41,6 +41,10 @@ impl App {
     }
 
     fn next(&mut self) {
+        if self.hosts.is_empty() {
+            self.table_state.select(None);
+            return;
+        }
         let i = match self.table_state.selected() {
             Some(i) => {
                 if i >= self.hosts.len() - 1 {
@@ -55,6 +59,10 @@ impl App {
     }
 
     fn previous(&mut self) {
+        if self.hosts.is_empty() {
+            self.table_state.select(None);
+            return;
+        }
         let i = match self.table_state.selected() {
             Some(i) => {
                 if i == 0 {
@@ -69,11 +77,15 @@ impl App {
     }
 
     fn selected_host(&self) -> Option<&HostProfile> {
-        self.table_state.selected().map(|i| &self.hosts[i])
+        self.table_state.selected().and_then(|i| self.hosts.get(i))
     }
 
     async fn refresh_hosts(&mut self) -> Result<()> {
         self.hosts = self.repo.list_hosts()?;
+        if self.selected_host().is_none() {
+            self.table_state
+                .select((!self.hosts.is_empty()).then_some(0));
+        }
         Ok(())
     }
 }
@@ -86,8 +98,12 @@ pub async fn run(hosts: Vec<HostProfile>, repo: Arc<HostRepository>) -> Result<(
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(hosts, repo);
+    let (updates, results) = std::sync::mpsc::channel();
 
     loop {
+        for message in results.try_iter() {
+            app.status = message;
+        }
         terminal.draw(|frame| {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -98,8 +114,12 @@ pub async fn run(hosts: Vec<HostProfile>, repo: Arc<HostRepository>) -> Result<(
                 ])
                 .split(frame.area());
 
-            let header = Paragraph::new("Igará — remote host manager")
-                .block(Block::default().title("Header").borders(Borders::ALL));
+            let header = Paragraph::new(if app.hosts.is_empty() {
+                "No hosts. Register your first with igara host add --help"
+            } else {
+                "Igará — remote host manager"
+            })
+            .block(Block::default().title("Header").borders(Borders::ALL));
             frame.render_widget(header, chunks[0]);
 
             let rows = app.hosts.iter().map(|host| {
@@ -168,23 +188,21 @@ pub async fn run(hosts: Vec<HostProfile>, repo: Arc<HostRepository>) -> Result<(
                         terminal.clear()?;
                     }
                 }
-                KeyCode::Char('p') => {
-                    if let Some(host) = app.selected_host() {
-                        let host_clone = host.clone();
-                        app.status = format!("Deploying Postgres to {}...", host.name);
+                KeyCode::Char(c @ ('p' | 'v')) => {
+                    if let Some(host) = app.selected_host().cloned() {
+                        let service = if c == 'p' {
+                            SharedService::Postgres
+                        } else {
+                            SharedService::Valkey
+                        };
+                        app.status = format!("Deploying {service:?} to {}...", host.name);
+                        let updates = updates.clone();
                         tokio::spawn(async move {
-                            let _ = services::deploy_service(&host_clone, SharedService::Postgres)
-                                .await;
-                        });
-                    }
-                }
-                KeyCode::Char('v') => {
-                    if let Some(host) = app.selected_host() {
-                        let host_clone = host.clone();
-                        app.status = format!("Deploying Valkey to {}...", host.name);
-                        tokio::spawn(async move {
-                            let _ =
-                                services::deploy_service(&host_clone, SharedService::Valkey).await;
+                            let message = match services::deploy_service(&host, service).await {
+                                Ok(()) => format!("{service:?} running on {}", host.name),
+                                Err(error) => error.to_string(),
+                            };
+                            let _ = updates.send(message);
                         });
                     }
                 }
@@ -276,6 +294,17 @@ mod tests {
         let app = App::new(hosts, setup_repo());
         assert_eq!(app.table_state.selected(), Some(0));
         assert_eq!(app.selected_host().unwrap().name, "alpha");
+    }
+
+    #[test]
+    fn empty_navigation_never_selects_a_host() {
+        let mut app = App::new(vec![], setup_repo());
+        for _ in 0..3 {
+            app.next();
+            assert!(app.selected_host().is_none());
+            app.previous();
+            assert!(app.table_state.selected().is_none());
+        }
     }
 
     #[test]

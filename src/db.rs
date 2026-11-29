@@ -19,6 +19,7 @@ pub fn run_migrations(conn: &mut Connection) -> Result<()> {
         M::up(include_str!("../migrations/0005_indices.sql")),
         M::up(include_str!("../migrations/0006_proxy_jump.sql")),
         M::up(include_str!("../migrations/0007_health.sql")),
+        M::up(include_str!("../migrations/0008_builds.sql")),
     ]);
     migrations.to_latest(conn)?;
     Ok(())

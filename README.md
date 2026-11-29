@@ -71,6 +71,52 @@ environment variables to the host. The build command itself runs with the SSH
 user's permissions; only run trusted project code on trusted hosts. Private package
 registries or other services may still require their own credentials.
 
+### Build profiles, preview and recovery
+
+Place `igara-build.json` in the source directory. Each key names one profile:
+
+```json
+{
+  "release": {
+    "command": ["cargo", "build", "--release"],
+    "excludes": ["scratch"],
+    "artifacts": ["target/release/app"],
+    "execution_timeout": 1800
+  }
+}
+```
+
+`igara build beefy --profile release --dry-run` lists the actual local tar entries,
+exclusion patterns, command and archive size without opening SSH. Drop `--dry-run`
+to execute. Explicit command and timeout arguments override profile values;
+repeatable exclusions and artifact paths are combined.
+
+```sh
+igara builds history             # CLI and MCP builds recorded by this version
+igara builds fetch BUILD_ID      # retry unpublished artifacts, without rebuilding
+igara builds clean               # inspect retained, recorded workspaces over SSH
+igara builds clean BUILD_ID --apply
+```
+
+Fetch reuses the original output directory, host registration, SSH config and byte
+limit. It never replaces an existing destination. A recovered workspace remains
+available until explicitly removed. History contains phase and workspace status,
+not command output. Builds interrupted by forced client termination may have no
+finish time; cleanup does not target those uncertain records or older untracked directories.
+
+## Bootstrap and shared services
+
+`igara bootstrap plan beefy` previews package, service, group and Docker config
+changes. `apply` computes the same plan, preserves other `daemon.json` settings
+and restarts Docker for a BuildKit change only when needed.
+
+`igara docker deploy beefy postgres` (or `valkey`) publishes on remote loopback;
+`--public` explicitly binds all IPv4 interfaces. Postgres gets a randomly generated
+password at creation, passed through stdin to Docker. As with other Docker
+environment settings it is visible to administrators of that daemon. Existing
+unmanaged containers, including legacy installations, are left untouched. Running
+matching services are reused and stopped ones restarted with their existing data.
+
 ## Diagnose prerequisites
 
 ```bash
@@ -82,7 +128,8 @@ Doctor checks local SSH/tar/key-generation tools, optional Docker, the selected
 host's key permissions (Unix; Windows ACLs need manual inspection), bounded SSH
 authentication, Python/process supervision, remote tar/Docker availability and
 home filesystem free space. It does not install tools, fix permissions, create
-configuration or scan other hosts. Docker presence does not prove daemon health;
+configuration or scan other hosts. Bounded Docker probes distinguish CLI presence,
+daemon access, permission failures and unreachable daemons;
 free space is a snapshot, not a reservation. Failed checks return a nonzero exit
 status; optional missing tools/low disk space are warnings.
 
