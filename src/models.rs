@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::fmt::{Display, Formatter};
 use std::str::FromStr;
@@ -105,8 +105,8 @@ pub struct HostProfile {
     pub is_default: bool,
     pub tags: Vec<String>,
     pub health: Option<HostHealth>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -123,7 +123,7 @@ pub struct CreateHostOptions {
 
 impl HostProfile {
     pub fn new(opts: CreateHostOptions) -> Self {
-        let now = Utc::now();
+        let now = Timestamp::now();
         Self {
             id: HostId::new(),
             ssh_alias: opts.name.clone(),
@@ -160,7 +160,7 @@ pub struct HostCapabilities {
     pub has_nvidia: bool,
     pub docker_version: Option<String>,
     pub tailscale_ip: Option<String>,
-    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_checked_at: Option<Timestamp>,
 }
 
 #[allow(dead_code)]
@@ -191,14 +191,14 @@ pub struct BootstrapRun {
     pub action_name: String,
     pub status: BootstrapStatus,
     pub output: String,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostHealth {
     pub host_id: HostId,
     pub is_up: bool,
-    pub last_checked_at: DateTime<Utc>,
+    pub last_checked_at: Timestamp,
 }
 
 #[cfg(test)]

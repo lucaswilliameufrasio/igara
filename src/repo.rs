@@ -1,7 +1,7 @@
 use crate::errors::IgaraError;
 use crate::models::{ConnectionMode, HostHealth, HostId, HostProfile, PlatformFamily};
-use chrono::{DateTime, Utc};
 use color_eyre::eyre::Result;
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -25,12 +25,10 @@ fn parse_platform_family(value: &str) -> rusqlite::Result<PlatformFamily> {
     })
 }
 
-fn parse_timestamp(value: &str) -> rusqlite::Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(value)
-        .map(|dt| dt.with_timezone(&Utc))
-        .map_err(|err| {
-            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
-        })
+fn parse_timestamp(value: &str) -> rusqlite::Result<Timestamp> {
+    value.parse::<Timestamp>().map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+    })
 }
 
 #[derive(Debug)]
@@ -71,8 +69,8 @@ impl HostRepository {
                 host.ssh_key_path,
                 host.docker_context_name,
                 if host.is_default { 1 } else { 0 },
-                host.created_at.to_rfc3339(),
-                host.updated_at.to_rfc3339(),
+                host.created_at.to_string(),
+                host.updated_at.to_string(),
             ],
         )?;
 
@@ -234,7 +232,7 @@ impl HostRepository {
             params![
                 host_id.to_string(),
                 if is_up { 1 } else { 0 },
-                Utc::now().to_rfc3339()
+                Timestamp::now().to_string()
             ],
         )?;
         Ok(())
@@ -322,8 +320,8 @@ mod tests {
         assert_eq!(
             parse_timestamp("2026-08-13T09:33:27.123456+00:00")
                 .unwrap()
-                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-            "2026-08-13T09:33:27Z"
+                .to_string(),
+            "2026-08-13T09:33:27.123456Z"
         );
         assert!(parse_timestamp("not-a-date").is_err());
     }
