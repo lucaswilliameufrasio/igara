@@ -2,7 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.2.1] - 2026-11-06
+## [0.3.0] - 2026-11-29
+
+### Breaking Changes
+
+- *(deps)* [**breaking**] Refresh Rust dependencies and replace chrono
+
+### Features
+
+- Add recoverable builds and harden remote host management
+## [0.2.1] - 2026-11-07
 
 ### Bug Fixes
 
